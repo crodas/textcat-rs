@@ -11,7 +11,7 @@ version = "0.4.0"
 authors = ["Cesar Rodas <cesar@rodasm.com.py>"]
 edition = "2024"
 rust-version = "1.86"
-exclude = ["tests/*"]
+exclude = ["tests/*", "benches/*"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -19,6 +19,27 @@ serde_json = "1.0"
 thiserror = "2.0"
 glob = "0.3.4"
 unicode-segmentation = "1.13"
+
+[lib]
+bench = false
+
+[[bin]]
+name = "learn"
+path = "src/bin/learn.rs"
+bench = false
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = [
+    "cargo_bench_support",
+] }
+
+[[bench]]
+name = "extraction"
+harness = false
+
+[[bench]]
+name = "classification"
+harness = false
 
 [lints.rust]
 missing_docs = "deny"
