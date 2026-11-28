@@ -1,8 +1,10 @@
 //! N-gram extraction, ranking and rank-distance comparison.
 
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::min;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::slice;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -140,7 +142,12 @@ impl<'de> Deserialize<'de> for Ngram {
 #[derive(Debug, Clone)]
 pub struct Ngrams {
     ngrams: Vec<Ngram>,
-    index: HashMap<String, usize>,
+
+    /// Hashed without SipHash's collision resistance, which costs more than
+    /// the hash itself on keys this short. The keys are n-grams of the text
+    /// being categorized rather than anything a caller chooses, and a
+    /// collision storm would cost throughput on a local computation.
+    index: FxHashMap<String, usize>,
 }
 
 impl From<Vec<&str>> for Ngrams {
@@ -155,10 +162,13 @@ impl From<Vec<&str>> for Ngrams {
 
 impl From<Vec<Ngram>> for Ngrams {
     fn from(ngrams: Vec<Ngram>) -> Self {
-        let mut index = HashMap::new();
+        let mut index =
+            FxHashMap::with_capacity_and_hasher(ngrams.len(), FxBuildHasher);
 
-        for (pos, ngram) in ngrams.iter().enumerate() {
-            index.entry(ngram.ngram().to_string()).or_insert(pos);
+        for (position, ngram) in ngrams.iter().enumerate() {
+            if !index.contains_key(ngram.ngram()) {
+                index.insert(ngram.ngram().to_string(), position);
+            }
         }
 
         Ngrams { ngrams, index }
@@ -198,10 +208,11 @@ impl Ngrams {
     /// Ranks the n-grams of `text` of every length from 1 up to but not
     /// including `length`.
     pub fn new(text: &str, length: u8) -> Ngrams {
-        let mut ngrams = Ngrams::parse_text(text, length as usize)
-            .into_iter()
-            .map(|(ngram, score)| Ngram { ngram, score })
-            .collect::<Vec<Ngram>>();
+        let mut ngrams =
+            Ngrams::count_ngrams::<FxBuildHasher>(text, length as usize)
+                .into_iter()
+                .map(|(ngram, score)| Ngram { ngram, score })
+                .collect::<Vec<Ngram>>();
 
         ngrams.sort_unstable_by(|a, b| {
             if a.score() == b.score() {
@@ -270,9 +281,22 @@ impl Ngrams {
     /// Counts how often each n-gram of length 1 up to but not including
     /// `length` occurs in `text`.
     pub fn parse_text(text: &str, length: usize) -> HashMap<String, u64> {
+        Self::count_ngrams(text, length)
+    }
+
+    /// Counts n-grams into whichever map the caller asks for, so the public
+    /// [`Ngrams::parse_text`] can keep returning a standard one while this
+    /// crate counts into a faster one.
+    ///
+    /// Looking an n-gram up before inserting it means the second hash is paid
+    /// only on a first sighting, which on real text is the minority of them.
+    fn count_ngrams<S>(text: &str, length: usize) -> HashMap<String, u64, S>
+    where
+        S: BuildHasher + Default,
+    {
         let padded = padded_text(text);
         let offsets = character_offsets(&padded);
-        let mut counts: HashMap<String, u64> = HashMap::new();
+        let mut counts: HashMap<String, u64, S> = HashMap::default();
 
         for len in 1..length {
             for_each_ngram(&padded, &offsets, len, |ngram| {
