@@ -6,6 +6,7 @@ use std::cmp::min;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::slice;
+use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How many of the highest-ranked n-grams a stored profile keeps.
@@ -143,11 +144,15 @@ impl<'de> Deserialize<'de> for Ngram {
 pub struct Ngrams {
     ngrams: Vec<Ngram>,
 
+    /// Built on the first lookup rather than at construction, because a
+    /// trained profile is only ever asked for distances and a distance reads
+    /// the ranking of the text being classified, never its own.
+    ///
     /// Hashed without SipHash's collision resistance, which costs more than
     /// the hash itself on keys this short. The keys are n-grams of the text
     /// being categorized rather than anything a caller chooses, and a
     /// collision storm would cost throughput on a local computation.
-    index: FxHashMap<String, usize>,
+    index: OnceLock<FxHashMap<String, usize>>,
 }
 
 impl From<Vec<&str>> for Ngrams {
@@ -162,16 +167,10 @@ impl From<Vec<&str>> for Ngrams {
 
 impl From<Vec<Ngram>> for Ngrams {
     fn from(ngrams: Vec<Ngram>) -> Self {
-        let mut index =
-            FxHashMap::with_capacity_and_hasher(ngrams.len(), FxBuildHasher);
-
-        for (position, ngram) in ngrams.iter().enumerate() {
-            if !index.contains_key(ngram.ngram()) {
-                index.insert(ngram.ngram().to_string(), position);
-            }
+        Ngrams {
+            ngrams,
+            index: OnceLock::new(),
         }
-
-        Ngrams { ngrams, index }
     }
 }
 
@@ -315,7 +314,9 @@ impl Ngrams {
     /// Out-of-place distance[^1] from this profile to `another`, where lower
     /// means closer.
     ///
-    /// `self` is the trained profile and `another` the text being classified.
+    /// `self` is the trained profile and `another` the text being classified,
+    /// whose ranking is taken once rather than per n-gram, since reaching it
+    /// has to check whether it has been built yet.
     /// Only the first [`PROFILE_LEN`] n-grams count, which is what
     /// serialization keeps, so a profile trained in memory scores the same as
     /// the same profile loaded from a file, and a profile trained on a longer
@@ -323,13 +324,15 @@ impl Ngrams {
     ///
     /// [^1]: Cavnar and Trenkle, 1994.
     pub fn distance(&self, another: &Ngrams) -> u64 {
+        let ranking = another.index();
+
         self.ngrams
             .iter()
             .take(PROFILE_LEN)
             .map(|ngram| {
-                another
-                    .position(ngram.ngram())
-                    .map_or(MISS_PENALTY, |position| position as u64)
+                ranking
+                    .get(ngram.ngram())
+                    .map_or(MISS_PENALTY, |position| *position as u64)
             })
             .sum()
     }
@@ -351,14 +354,35 @@ impl Ngrams {
         self.len() == 0
     }
 
+    /// The rank of every n-gram, built on first use and then kept.
+    ///
+    /// An n-gram that appears twice keeps the lower of its ranks, so a
+    /// profile assembled with a repeat scores against its first sighting.
+    fn index(&self) -> &FxHashMap<String, usize> {
+        self.index.get_or_init(|| {
+            let mut index = FxHashMap::with_capacity_and_hasher(
+                self.ngrams.len(),
+                FxBuildHasher,
+            );
+
+            for (position, ngram) in self.ngrams.iter().enumerate() {
+                if !index.contains_key(ngram.ngram()) {
+                    index.insert(ngram.ngram().to_string(), position);
+                }
+            }
+
+            index
+        })
+    }
+
     /// Where `ngram` sits in the ranking, or `None` if it is absent.
     pub fn position(&self, ngram: &str) -> Option<usize> {
-        self.index.get(ngram).copied()
+        self.index().get(ngram).copied()
     }
 
     /// Looks `ngram` up by value rather than by rank.
     pub fn ngram(&self, ngram: &str) -> Option<&Ngram> {
-        self.index
+        self.index()
             .get(ngram)
             .and_then(|position| self.ngrams.get(*position))
     }
