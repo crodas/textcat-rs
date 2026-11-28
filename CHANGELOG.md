@@ -19,8 +19,20 @@
 - `Ngrams::iter` and `IntoIterator for &Ngrams`, for walking a profile without the allocation `to_vec` costs.
 - `Categories::threshold`, `Default for Categories` and `Debug for Categories`.
 - `Ngrams::ngram`, which looks an n-gram up by value, as the counterpart to `position`. It existed but was private.
-- Tests for classification, persistence round-tripping and threshold handling, none of which had any.
+- Tests for classification, persistence round-tripping and threshold handling, none of which had any, plus a golden snapshot of n-gram extraction and benchmarks under `benches/`.
 - A changelog, and a README whose examples are compiled as doctests.
+
+### Performance
+
+Measured with the benchmarks this release adds, against the same code before any of it landed.
+
+- Assembling a set of fifty four-hundred-n-gram profiles, which is what a consumer with pre-trained profiles pays at startup, is 81% faster. A profile's ranking map is now built on the first lookup rather than at construction, and a trained profile is only ever asked for distances, which read the ranking of the text being classified and never its own.
+- Classifying a sentence against fifty profiles is 60% faster, and against two profiles 52% faster.
+- Extracting and ranking the n-grams of a document is 58% faster, and of a sentence 63% faster. An n-gram is now cut as a slice of the padded text rather than allocated, so only a first sighting allocates: a nine kilobyte document yields about thirty thousand n-grams of which five and a half thousand are distinct.
+- `Ngrams::split` and `split_and_group_by_ngrams` are 13% to 20% faster, with the same output.
+- A rank lookup is 42% faster on a hit and 63% on a miss.
+
+Extraction is unchanged to the byte. A golden snapshot of both sample files guards it, and the fifty language profiles of the main downstream consumer regenerate identically.
 
 ### Changed
 
@@ -30,7 +42,7 @@
 - `get_categories` returns `Vec<(T, u64)>`. Its `Option` was `None` only when nothing had been trained, which was indistinguishable from the empty `Vec` an unmatched sample produced.
 - `Ngram::ngram` returns `&str` instead of `&String`.
 - `Ngram` holds named fields instead of a tuple.
-- `thiserror` is a new dependency. The `glob` and `unicode-segmentation` floors moved to 0.3.4 and 1.13.
+- `thiserror` and `rustc-hash` are new dependencies, neither of which pulls in anything of its own. `rustc-hash` gives up collision resistance on the n-gram maps, where the keys are n-grams of the text being categorized rather than anything a caller chooses. The `glob` and `unicode-segmentation` floors moved to 0.3.4 and 1.13.
 - The sample files are no longer published to crates.io.
 
 ### Removed
