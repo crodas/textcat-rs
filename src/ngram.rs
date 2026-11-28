@@ -23,6 +23,72 @@ pub const PROFILE_LEN: usize = 400;
 /// is left alone rather than rescaling every stored model.
 const MISS_PENALTY: u64 = 5000;
 
+/// Lowercases `text` and runs its words together behind `_` separators, which
+/// is the form every n-gram is cut from.
+///
+/// Twice the lowercased length is an exact upper bound, since each word costs
+/// its own bytes plus one separator and no word is shorter than one byte.
+fn padded_text(text: &str) -> String {
+    let lowercase = text.to_lowercase();
+    let mut padded = String::with_capacity(2 * lowercase.len());
+
+    for word in lowercase.unicode_words() {
+        padded.push('_');
+        padded.push_str(word);
+    }
+
+    padded
+}
+
+/// The byte offset of every character of `text`, and one past the last.
+///
+/// Character positions are not byte positions outside ASCII, so a window of
+/// characters becomes a byte range through this table rather than being
+/// indexed into the text directly.
+fn character_offsets(text: &str) -> Vec<usize> {
+    let mut offsets: Vec<usize> =
+        text.char_indices().map(|(offset, _)| offset).collect();
+
+    offsets.push(text.len());
+
+    offsets
+}
+
+/// Hands `visit` every n-gram of exactly `len` characters, as a slice of
+/// `padded` rather than as a fresh `String`.
+///
+/// Counting an n-gram that has already been seen needs no allocation at all,
+/// and on real text most of them have: a nine kilobyte document yields about
+/// thirty thousand n-grams of which five and a half thousand are distinct.
+fn for_each_ngram<F>(padded: &str, offsets: &[usize], len: usize, mut visit: F)
+where
+    F: FnMut(&str),
+{
+    for window in offsets.windows(len + 1) {
+        let (Some(start), Some(end)) = (window.first(), window.last()) else {
+            break;
+        };
+
+        let Some(ngram) = padded.get(*start..*end) else {
+            break;
+        };
+
+        if ngram.is_empty() {
+            break;
+        }
+
+        if len == 1
+            && ngram.chars().next().is_some_and(|character| {
+                character.is_numeric() || character.is_ascii_punctuation()
+            })
+        {
+            continue;
+        }
+
+        visit(ngram);
+    }
+}
+
 /// An n-gram together with how often it was seen.
 #[derive(Clone, Debug)]
 pub struct Ngram {
@@ -137,7 +203,7 @@ impl Ngrams {
             .map(|(ngram, score)| Ngram { ngram, score })
             .collect::<Vec<Ngram>>();
 
-        ngrams.sort_by(|a, b| {
+        ngrams.sort_unstable_by(|a, b| {
             if a.score() == b.score() {
                 b.ngram().cmp(a.ngram())
             } else {
@@ -169,65 +235,57 @@ impl Ngrams {
         start: usize,
         end: usize,
     ) -> Vec<Vec<String>> {
-        let lowercase = text.to_lowercase();
-        let mut padded = String::with_capacity(lowercase.len() + 1);
+        let padded = padded_text(text);
+        let offsets = character_offsets(&padded);
 
-        for word in lowercase.unicode_words() {
-            padded.push('_');
-            padded.push_str(word);
-        }
+        (start..end)
+            .map(|len| {
+                let mut ngrams = Vec::new();
 
-        let text: Vec<char> = padded.chars().collect();
-        let text_length = text.len();
-        let mut ngrams_set = Vec::new();
+                for_each_ngram(&padded, &offsets, len, |ngram| {
+                    ngrams.push(ngram.to_string());
+                });
 
-        for len in start..end {
-            let mut ngrams = Vec::new();
-
-            for i in 0..text_length {
-                if i + len > text_length {
-                    break;
-                }
-
-                if len == 1
-                    && (text[i].is_numeric() || text[i].is_ascii_punctuation())
-                {
-                    continue;
-                }
-
-                let ngram: String = text[i..i + len].iter().collect();
-                if ngram.is_empty() {
-                    break;
-                }
-
-                ngrams.push(ngram);
-            }
-
-            ngrams_set.push(ngrams);
-        }
-
-        ngrams_set
+                ngrams
+            })
+            .collect()
     }
 
     /// Splits `text` into n-grams of every length from `start` up to but not
     /// including `end`, flattened into one vector.
     pub fn split(text: &str, start: usize, end: usize) -> Vec<String> {
-        Self::split_and_group_by_ngrams(text, start, end)
-            .into_iter()
-            .flatten()
-            .collect()
+        let padded = padded_text(text);
+        let offsets = character_offsets(&padded);
+        let mut ngrams = Vec::new();
+
+        for len in start..end {
+            for_each_ngram(&padded, &offsets, len, |ngram| {
+                ngrams.push(ngram.to_string());
+            });
+        }
+
+        ngrams
     }
 
     /// Counts how often each n-gram of length 1 up to but not including
     /// `length` occurs in `text`.
     pub fn parse_text(text: &str, length: usize) -> HashMap<String, u64> {
-        let mut ngrams: HashMap<String, u64> = HashMap::new();
+        let padded = padded_text(text);
+        let offsets = character_offsets(&padded);
+        let mut counts: HashMap<String, u64> = HashMap::new();
 
-        for ngram in Self::split(text, 1, length) {
-            *ngrams.entry(ngram).or_insert(0) += 1;
+        for len in 1..length {
+            for_each_ngram(&padded, &offsets, len, |ngram| {
+                match counts.get_mut(ngram) {
+                    Some(count) => *count += 1,
+                    None => {
+                        counts.insert(ngram.to_string(), 1);
+                    }
+                }
+            });
         }
 
-        ngrams
+        counts
     }
 
     /// Out-of-place distance[^1] from this profile to `another`, where lower

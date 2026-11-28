@@ -3,11 +3,7 @@
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
-use textcat::{
-    PROFILE_LEN,
-    category::Categories,
-    ngram::Ngrams,
-};
+use textcat::{PROFILE_LEN, category::Categories, ngram::Ngrams};
 
 /// Matches the number of languages the main downstream consumer carries, so
 /// the per-classification lookup count is realistic.
@@ -15,8 +11,7 @@ const PROFILES: usize = 50;
 
 const DOCUMENT: &str = include_str!("fixtures/english.sample");
 
-const SHORT: &str =
-    "No one shall be subjected to torture or to cruel, inhuman or degrading \
+const SHORT: &str = "No one shall be subjected to torture or to cruel, inhuman or degrading \
      treatment or punishment.";
 
 /// Profiles that differ from one another, by rotating one ranking, so the

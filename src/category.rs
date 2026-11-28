@@ -10,7 +10,7 @@ use std::{
     ffi::OsStr,
     fmt,
     fs::File,
-    io::{BufReader, Read, Write},
+    io::{Read, Write},
 };
 
 /// How much worse than the closest candidate a category may score and still
@@ -249,13 +249,13 @@ pub fn load<T>(path: &str) -> Result<Categories<T>, Error>
 where
     for<'a> T: PartialEq<T> + Serialize + Deserialize<'a> + Clone,
 {
-    let file = File::open(path).map_err(Error::io(path))?;
+    let mut file = File::open(path).map_err(Error::io(path))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).map_err(Error::io(path))?;
 
-    serde_json::from_reader(BufReader::new(file)).map_err(|source| {
-        Error::Decode {
-            path: path.into(),
-            source,
-        }
+    serde_json::from_slice(&buf).map_err(|source| Error::Decode {
+        path: path.into(),
+        source,
     })
 }
 
