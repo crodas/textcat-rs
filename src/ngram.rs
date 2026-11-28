@@ -1,27 +1,49 @@
-//! # NGram
-//!
-//! NGram module. This module is responsible for parsing and sorting ngrams from texts.
+//! N-gram extraction, ranking and rank-distance comparison.
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::min;
 use std::collections::HashMap;
-use std::iter::FromIterator;
+use std::slice;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Ngram structure
+/// How many of the highest-ranked n-grams a stored profile keeps.
 ///
-/// An ngram is a tuple the ngram (string) and its score
-#[derive(Debug, Clone)]
-pub struct Ngram((String, u64));
+/// Serialization truncates to this and [`Ngrams::distance`] compares no more
+/// than this, so a profile scores the same whether it was just trained or read
+/// back from a file.
+pub const PROFILE_LEN: usize = 400;
+
+/// What an n-gram missing from the other side costs.
+///
+/// Distances are only comparable between profiles that agree on this value, so
+/// changing it invalidates every model trained before the change.
+const MISS_PENALTY: u64 = 5000;
+
+/// An n-gram together with how often it was seen.
+#[derive(Clone, Debug)]
+pub struct Ngram {
+    ngram: String,
+    score: u64,
+}
 
 impl Ngram {
-    /// Returns a reference to the ngram
-    pub fn ngram(&self) -> &String {
-        &self.0 .0
+    /// Builds an n-gram, for feeding a profile that was ranked elsewhere.
+    pub fn new(ngram: impl Into<String>, score: u64) -> Self {
+        Self {
+            ngram: ngram.into(),
+            score,
+        }
     }
 
-    /// Returns the score of the ngram
+    /// The n-gram itself.
+    pub fn ngram(&self) -> &str {
+        &self.ngram
+    }
+
+    /// How often this n-gram was seen while training, or 0 when it came from a
+    /// stored profile, which keeps rank order and discards counts.
     pub fn score(&self) -> u64 {
-        self.0 .1
+        self.score
     }
 }
 
@@ -30,7 +52,7 @@ impl Serialize for Ngram {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.ngram())
+        serializer.serialize_str(self.ngram())
     }
 }
 
@@ -39,12 +61,12 @@ impl<'de> Deserialize<'de> for Ngram {
     where
         D: Deserializer<'de>,
     {
-        let str = Deserialize::deserialize(deserializer)?;
-        Ok(Ngram((str, 0)))
+        let ngram = String::deserialize(deserializer)?;
+        Ok(Ngram::new(ngram, 0))
     }
 }
 
-/// Set of ngrams
+/// N-grams of one text, ranked most frequent first.
 #[derive(Debug, Clone)]
 pub struct Ngrams {
     ngrams: Vec<Ngram>,
@@ -55,7 +77,7 @@ impl From<Vec<&str>> for Ngrams {
     fn from(value: Vec<&str>) -> Self {
         value
             .iter()
-            .map(|w| Ngram((w.to_string(), 0)))
+            .map(|ngram| Ngram::new(*ngram, 0))
             .collect::<Vec<Ngram>>()
             .into()
     }
@@ -66,7 +88,7 @@ impl From<Vec<Ngram>> for Ngrams {
         let mut index = HashMap::new();
 
         for (pos, ngram) in ngrams.iter().enumerate() {
-            index.entry(ngram.ngram().clone()).or_insert(pos);
+            index.entry(ngram.ngram().to_string()).or_insert(pos);
         }
 
         Ngrams { ngrams, index }
@@ -88,23 +110,32 @@ impl Serialize for Ngrams {
     where
         S: Serializer,
     {
-        let l = min(400, self.ngrams.len());
-        self.ngrams[0..l].serialize(serializer)
+        let keep = min(PROFILE_LEN, self.ngrams.len());
+        self.ngrams[0..keep].serialize(serializer)
+    }
+}
+
+impl<'a> IntoIterator for &'a Ngrams {
+    type Item = &'a Ngram;
+    type IntoIter = slice::Iter<'a, Ngram>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.ngrams.iter()
     }
 }
 
 impl Ngrams {
-    /// Creates a new Ngrams structure from a given text
-    /// (the ngrams length are from 2 ... length).
+    /// Ranks the n-grams of `text` of every length from 1 up to but not
+    /// including `length`.
     pub fn new(text: &str, length: u8) -> Ngrams {
         let mut ngrams = Ngrams::parse_text(text, length as usize)
             .into_iter()
-            .map(Ngram)
+            .map(|(ngram, score)| Ngram { ngram, score })
             .collect::<Vec<Ngram>>();
 
         ngrams.sort_by(|a, b| {
             if a.score() == b.score() {
-                b.ngram().cmp(&a.ngram())
+                b.ngram().cmp(a.ngram())
             } else {
                 b.score().cmp(&a.score())
             }
@@ -113,28 +144,38 @@ impl Ngrams {
         ngrams.into()
     }
 
-    /// Returns a vector of strings of ngrams sorted by the rank
+    /// The n-grams in rank order.
     pub fn to_vec(&self) -> Vec<&str> {
-        self.ngrams.iter().map(|w| w.0 .0.as_str()).collect()
+        self.ngrams.iter().map(|ngram| ngram.ngram()).collect()
     }
 
-    /// Splits the texts from ngrams, from start to end length. NGrams are in their own
-    /// vector grouped by length.
+    /// Walks the n-grams in rank order without the allocation
+    /// [`Ngrams::to_vec`] costs.
+    pub fn iter(&self) -> slice::Iter<'_, Ngram> {
+        self.ngrams.iter()
+    }
+
+    /// Splits `text` into n-grams of each length from `start` up to but not
+    /// including `end`, one vector per length.
+    ///
+    /// Words are prefixed with `_` so that an n-gram spanning a word boundary
+    /// is distinguishable from the same letters inside a word.
     pub fn split_and_group_by_ngrams(
         text: &str,
         start: usize,
         end: usize,
     ) -> Vec<Vec<String>> {
-        let text: Vec<char> = text
-            .to_lowercase()
-            .unicode_words()
-            .fold(String::new(), |a, b| a + "_" + b)
-            .chars()
-            .collect::<Vec<_>>();
+        let lowercase = text.to_lowercase();
+        let mut padded = String::with_capacity(lowercase.len() + 1);
 
-        let mut ngrams_set = Vec::new();
+        for word in lowercase.unicode_words() {
+            padded.push('_');
+            padded.push_str(word);
+        }
 
+        let text: Vec<char> = padded.chars().collect();
         let text_length = text.len();
+        let mut ngrams_set = Vec::new();
 
         for len in start..end {
             let mut ngrams = Vec::new();
@@ -149,7 +190,8 @@ impl Ngrams {
                 {
                     continue;
                 }
-                let ngram = String::from_iter(&text[i..i + len]);
+
+                let ngram: String = text[i..i + len].iter().collect();
                 if ngram.is_empty() {
                     break;
                 }
@@ -163,7 +205,8 @@ impl Ngrams {
         ngrams_set
     }
 
-    /// Splits a given text into ngrams
+    /// Splits `text` into n-grams of every length from `start` up to but not
+    /// including `end`, flattened into one vector.
     pub fn split(text: &str, start: usize, end: usize) -> Vec<String> {
         Self::split_and_group_by_ngrams(text, start, end)
             .into_iter()
@@ -171,107 +214,100 @@ impl Ngrams {
             .collect()
     }
 
-    /// Creates a HashMap of ngram -> count
+    /// Counts how often each n-gram of length 1 up to but not including
+    /// `length` occurs in `text`.
     pub fn parse_text(text: &str, length: usize) -> HashMap<String, u64> {
         let mut ngrams: HashMap<String, u64> = HashMap::new();
 
-        Self::split(&text, 1, length)
-            .iter()
-            .map(|ngram| {
-                let count = ngrams.entry((&ngram).to_string()).or_insert(0);
-                *count += 1;
-            })
-            .for_each(drop);
+        for ngram in Self::split(text, 1, length) {
+            *ngrams.entry(ngram).or_insert(0) += 1;
+        }
 
         ngrams
     }
 
-    /// Very simple distance algorithm know as Out of place[1]
+    /// Out-of-place distance[^1] from this profile to `another`, where lower
+    /// means closer.
     ///
-    /// TODO: experiment with other more sophisticated distances algorithm like PageRank (although that
-    /// would require a serialization change).
+    /// `self` is the trained profile and `another` the text being classified.
+    /// Only the first [`PROFILE_LEN`] n-grams count, which is what
+    /// serialization keeps, so a profile trained in memory scores the same as
+    /// the same profile loaded from a file, and a profile trained on a longer
+    /// sample is not penalized for having a longer tail.
     ///
-    /// [1] https://www.researchgate.net/figure/Out-of-Place-Measure-Computation-adapted-from-Cavnar-and-Trenkle-1994_fig2_220746484
+    /// [^1]: Cavnar and Trenkle, 1994.
     pub fn distance(&self, another: &Ngrams) -> u64 {
         self.ngrams
             .iter()
-            .map(|n| another.position(n.ngram()).map_or(5000_u64, |v| v as u64))
+            .take(PROFILE_LEN)
+            .map(|ngram| {
+                another
+                    .position(ngram.ngram())
+                    .map_or(MISS_PENALTY, |position| position as u64)
+            })
             .sum()
     }
 
-    /// Gets an ngram by their position
+    /// The n-gram ranked at `pos`, or `None` past the end.
     pub fn get_by_position(&self, pos: usize) -> Option<&Ngram> {
         self.ngrams.get(pos)
     }
 
-    /// Returns the a length of ngarms
+    /// How many n-grams were extracted, before any truncation to
+    /// [`PROFILE_LEN`].
     pub fn len(&self) -> usize {
         self.ngrams.len()
     }
 
-    /// Returns true if the ngrams has a length of 0.
+    /// Whether no n-grams were extracted, which is what an empty or
+    /// punctuation-only text gives.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Returns the position in which a given Ngram is located
-    /// in the ranking or None if it is not found.
+    /// Where `ngram` sits in the ranking, or `None` if it is absent.
     pub fn position(&self, ngram: &str) -> Option<usize> {
-        self.index.get(ngram).map(|pos| *pos)
+        self.index.get(ngram).copied()
     }
 
-    /// Search for an ngram and returns the Ngram struct or None.
-    fn ngram(&self, ngram: &str) -> Option<&Ngram> {
-        self.index.get(ngram).map(|pos| &self.ngrams[*pos])
+    /// Looks `ngram` up by value rather than by rank.
+    pub fn ngram(&self, ngram: &str) -> Option<&Ngram> {
+        self.index
+            .get(ngram)
+            .and_then(|position| self.ngrams.get(*position))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::ngram::Ngrams;
+    use super::{Ngram, Ngrams, PROFILE_LEN};
+
+    const SAMPLE: &str =
+        "hi there, this is a test. Something else needs to be done.";
+
+    fn sample() -> Ngrams {
+        Ngrams::new(SAMPLE, 5)
+    }
 
     #[test]
     fn length() {
-        let ngrams = Ngrams::new(
-            &"hi there, this is a test. Something else needs to be done."
-                .to_string(),
-            5,
-        );
-
-        assert_eq!(160, ngrams.len());
+        assert_eq!(160, sample().len());
     }
 
     #[test]
     fn get_count() {
-        let ngrams = Ngrams::new(
-            &"hi there, this is a test. Something else needs to be done."
-                .to_string(),
-            5,
-        );
+        let ngrams = sample();
+
         assert_eq!(10, ngrams.get_by_position(0).expect("first ngram").score());
-        assert_eq!(
-            2,
-            ngrams.ngram(&"is".to_string()).expect("find ngram").score()
-        );
-        assert_eq!(
-            1,
-            ngrams
-                .ngram(&"this".to_string())
-                .expect("find ngram")
-                .score()
-        );
+        assert_eq!(2, ngrams.ngram("is").expect("find ngram").score());
+        assert_eq!(1, ngrams.ngram("this").expect("find ngram").score());
     }
 
     #[test]
     fn get_by_position() {
-        let ngrams = Ngrams::new(
-            &"hi there, this is a test. Something else needs to be done."
-                .to_string(),
-            5,
-        );
         assert_eq!(
             "e",
-            ngrams
+            sample()
                 .get_by_position(0)
                 .expect("find ngram by position")
                 .ngram()
@@ -280,13 +316,42 @@ mod tests {
 
     #[test]
     fn search() {
-        let ngrams = Ngrams::new(
-            &"hi there, this is a test. Something else needs to be done."
-                .to_string(),
-            5,
+        let ngrams = sample();
+
+        assert!(ngrams.ngram("notf").is_none());
+        assert!(ngrams.ngram("this").is_some());
+        assert_eq!(Some(5), ngrams.position("_t"));
+    }
+
+    #[test]
+    fn iter_follows_rank_order() {
+        let ngrams = sample();
+
+        assert_eq!(
+            ngrams.to_vec(),
+            ngrams.iter().map(Ngram::ngram).collect::<Vec<_>>()
         );
-        assert_eq!(true, ngrams.ngram(&"notf".to_string()).is_none());
-        assert_eq!(true, ngrams.ngram(&"this".to_string()).is_some());
-        assert_eq!(Some(5), ngrams.position(&"_t".to_string()))
+        assert_eq!(ngrams.len(), (&ngrams).into_iter().count());
+    }
+
+    #[test]
+    fn distance_to_self_is_the_sum_of_the_kept_ranks() {
+        let ngrams = sample();
+        let kept = ngrams.len().min(PROFILE_LEN);
+
+        assert_eq!((0..kept as u64).sum::<u64>(), ngrams.distance(&ngrams));
+    }
+
+    #[test]
+    fn a_longer_tail_does_not_change_the_distance() {
+        let profile: Ngrams = sample().to_vec().into();
+        let truncated: Ngrams = sample()
+            .to_vec()
+            .into_iter()
+            .take(PROFILE_LEN)
+            .collect::<Vec<_>>()
+            .into();
+
+        assert_eq!(profile.distance(&sample()), truncated.distance(&sample()));
     }
 }

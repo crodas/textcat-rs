@@ -1,29 +1,33 @@
-//! Category module
-//!
-//! This module groups sets of ngrams and their category into categories. This is useful to try
-//! unknown texts and see to which pre-trained category it belongs.
-use crate::ngram::Ngrams;
-use glob::{glob, Paths};
+//! Named n-gram profiles, and matching unknown text against them.
+
+use crate::{
+    error::{Error, InvalidThreshold},
+    ngram::Ngrams,
+};
+use glob::{Paths, glob};
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt::Display,
+    ffi::OsStr,
+    fmt,
     fs::File,
-    io::{BufReader, Error, ErrorKind, Read, Write},
+    io::{BufReader, Read, Write},
 };
 
-const DEFAULT_THRESHOLD: f32 = 0.03;
+/// How much worse than the closest candidate a category may score and still
+/// count as a tie.
+pub const DEFAULT_THRESHOLD: f32 = 0.03;
 
+/// Stored profiles predate the threshold being configurable, so a file that
+/// has no threshold in it loads with this one.
 fn default_threshold() -> f32 {
     DEFAULT_THRESHOLD
 }
 
-/// IoResult type
-pub type IoResult<T> = std::result::Result<T, Error>;
+/// How many n-gram lengths to extract. Profiles are only comparable when they
+/// were trained with the same value.
+const NGRAM_LENGTHS: u8 = 5;
 
-/// Category structure
-///
-/// A category is a 'name' given to a set o ngrams. N-grams are useful to extract features from
-/// categories to "train". The extracted knowledge can be serialize/deserialize with this struct.
+/// One category: a name and the n-grams that characterize it.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(bound = "T: Serialize, for<'a> T: Deserialize<'a>")]
 struct Category<T>
@@ -50,35 +54,32 @@ impl<T> Category<T>
 where
     for<'a> T: PartialEq<T> + Serialize + Deserialize<'a> + Clone,
 {
-    pub fn distance(&self, ngrams: &Ngrams) -> u64 {
+    fn distance(&self, ngrams: &Ngrams) -> u64 {
         self.ngrams.distance(ngrams)
     }
 
-    /// Exports the current structure as a vector
-    pub fn to_vec(&self) -> Vec<&str> {
+    fn to_vec(&self) -> Vec<&str> {
         self.ngrams.to_vec()
     }
 }
 
-/// This structure is the serialized/unserialized sorted first N n-grams from a text.
+/// A set of trained categories, ready to classify text or be written to a
+/// file.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(bound = "T: Serialize, for<'a> T: Deserialize<'a>")]
 pub struct Categories<T>
 where
     for<'a> T: PartialEq<T> + Serialize + Deserialize<'a> + Clone,
 {
-    /// Version of the file format. Not used at the moment but it will allow the program
-    /// to refuse to work older file formats.
+    /// Version of this crate that wrote the file. Informational: nothing reads
+    /// it back.
     version: String,
 
-    /// List of categories with their features/n-grams
+    /// The categories with their n-grams.
     categories: Vec<Category<T>>,
 
-    /// Runtime configuration.
-    ///
-    /// Minimun threshold to (0.00-0.99) to consider a match close enough from each
-    /// other. This setting can be updated with update set_threshold(0.01), the default
-    /// value is 3% (0.03)
+    /// Not serialized, because it is how a caller wants results filtered
+    /// rather than anything about the training.
     #[serde(
         skip_deserializing,
         skip_serializing,
@@ -92,21 +93,42 @@ where
     for<'a> T: PartialEq<T> + Serialize + Deserialize<'a> + Clone,
 {
     fn from(categories: Vec<(T, Vec<&str>)>) -> Self {
-        let mut new = Self::new();
-        new.categories = categories
-            .iter()
-            .map(|m| m.to_owned().into())
-            .collect::<Vec<Category<T>>>();
-        new
+        Self {
+            categories: categories.into_iter().map(Into::into).collect(),
+            ..Self::new()
+        }
     }
 }
 
-#[allow(clippy::new_without_default)]
+impl<T> fmt::Debug for Categories<T>
+where
+    for<'a> T: PartialEq<T> + Serialize + Deserialize<'a> + Clone + fmt::Debug,
+{
+    /// Prints the category names rather than their n-grams, of which a trained
+    /// set holds thousands.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Categories")
+            .field("version", &self.version)
+            .field("categories", &self.categories())
+            .field("threshold", &self.threshold)
+            .finish()
+    }
+}
+
+impl<T> Default for Categories<T>
+where
+    for<'a> T: PartialEq<T> + Serialize + Deserialize<'a> + Clone,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T> Categories<T>
 where
     for<'a> T: PartialEq<T> + Serialize + Deserialize<'a> + Clone,
 {
-    /// Creates a new instance of Categories
+    /// Creates an empty set, with [`DEFAULT_THRESHOLD`].
     pub fn new() -> Categories<T> {
         Categories {
             categories: Vec::new(),
@@ -115,7 +137,8 @@ where
         }
     }
 
-    /// Converts the current structure into a vector (language, [ngrams])
+    /// Converts the categories into name and n-gram pairs, which is the shape
+    /// [`From`] takes to build them back.
     pub fn to_vec(&self) -> Vec<(T, Vec<&str>)> {
         self.categories
             .iter()
@@ -123,10 +146,28 @@ where
             .collect()
     }
 
-    /// Updates the result threshold
-    pub fn set_threshold(&mut self, threshold: f32) -> Result<(), &str> {
-        if threshold <= 0.0 && 1.0 <= threshold {
-            return Err("The value has to between 0 and 1");
+    /// The window within which runners-up still count as a tie.
+    pub fn threshold(&self) -> f32 {
+        self.threshold
+    }
+
+    /// Sets the window within which runners-up still count as a tie.
+    ///
+    /// Widening it means more ties, so [`Categories::get_category`] answers
+    /// `None` more often and [`Categories::get_categories`] returns more
+    /// candidates.
+    ///
+    /// # Errors
+    ///
+    /// A threshold outside 0 to 1 inclusive, `NaN` included, is rejected
+    /// rather than clamped, since either bound would silently be the opposite
+    /// of what the caller asked for.
+    pub fn set_threshold(
+        &mut self,
+        threshold: f32,
+    ) -> Result<(), InvalidThreshold> {
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(InvalidThreshold(threshold));
         }
 
         self.threshold = threshold;
@@ -134,122 +175,159 @@ where
         Ok(())
     }
 
-    /// Returns a single category for a given text. If two categories or more categories
-    /// that are close together None will be returned.
+    /// The category of `sample`, or `None` when no single one stands out.
     pub fn get_category(&self, sample: &str) -> Option<T> {
-        if let Some(categories) = self.get_categories(sample) {
-            if categories.len() == 1 {
-                return Some(categories[0].0.to_owned());
-            }
+        match self.get_categories(sample).as_slice() {
+            [(name, _)] => Some(name.clone()),
+            _ => None,
         }
-
-        None
     }
 
-    /// Returns a sorted list of categories which are candidates and their score (the lower the better)
-    pub fn get_categories(&self, sample: &str) -> Option<Vec<(T, u64)>> {
-        let ngrams = Ngrams::new(sample, 5);
+    /// Every candidate within the threshold, closest first, each with its
+    /// n-gram distance, where lower is closer.
+    ///
+    /// The closest candidate is always included, so an empty result means no
+    /// categories have been trained.
+    pub fn get_categories(&self, sample: &str) -> Vec<(T, u64)> {
+        let ngrams = Ngrams::new(sample, NGRAM_LENGTHS);
 
-        let mut categories = self
+        let mut candidates = self
             .categories
             .iter()
             .map(|category| (category.distance(&ngrams), category))
             .collect::<Vec<(u64, &Category<T>)>>();
 
-        categories.sort_by(|a, b| a.0.cmp(&b.0));
+        candidates.sort_by_key(|(distance, _)| *distance);
 
-        let best_candidate = categories.first()?;
-        let threshold: u64 =
-            ((1.0 + self.threshold) * best_candidate.0 as f32) as u64;
+        let best = match candidates.first() {
+            Some((distance, _)) => *distance,
+            None => return Vec::new(),
+        };
 
-        Some(
-            categories
-                .iter()
-                .filter(|p| threshold > p.0)
-                .map(|p| (p.1.name.clone(), p.0))
-                .collect(),
-        )
+        let window = (((1.0 + self.threshold) * best as f32) as u64)
+            .max(best.saturating_add(1));
+
+        candidates
+            .iter()
+            .filter(|(distance, _)| window > *distance)
+            .map(|(distance, category)| (category.name.clone(), *distance))
+            .collect()
     }
 
-    /// Stores the categories in a JSON file.
-    pub fn persist(&self, output: &str) -> IoResult<()> {
-        let j = serde_json::to_string(&self)?;
-        File::create(output)?.write_all(j.as_bytes())?;
+    /// Writes the categories to `output` as JSON, keeping the closest
+    /// [`PROFILE_LEN`](crate::ngram::PROFILE_LEN) n-grams of each.
+    pub fn persist(&self, output: &str) -> Result<(), Error> {
+        let json = serde_json::to_string(&self).map_err(Error::Encode)?;
+
+        File::create(output)
+            .map_err(Error::io(output))?
+            .write_all(json.as_bytes())
+            .map_err(Error::io(output))?;
+
         Ok(())
     }
 
-    /// Add sample text to learn a new category.
+    /// Trains a category called `name` from `sample`.
     pub fn add_category(&mut self, name: T, sample: &str) {
         self.categories.push(Category {
             name,
-            ngrams: Ngrams::new(&<&str>::clone(&sample), 5),
+            ngrams: Ngrams::new(sample, NGRAM_LENGTHS),
         });
     }
 
-    /// Returns all categories in this file content
+    /// The names of every trained category.
     pub fn categories(&self) -> Vec<T> {
-        self.categories.iter().map(|r| r.name.clone()).collect()
+        self.categories
+            .iter()
+            .map(|category| category.name.clone())
+            .collect()
     }
 }
 
-/// Loads categories stored from a file.
-pub fn load<T>(path: &str) -> IoResult<Categories<T>>
+/// Reads categories written by [`Categories::persist`].
+pub fn load<T>(path: &str) -> Result<Categories<T>, Error>
 where
     for<'a> T: PartialEq<T> + Serialize + Deserialize<'a> + Clone,
 {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    let u = serde_json::from_reader(reader)?;
+    let file = File::open(path).map_err(Error::io(path))?;
 
-    Ok(u)
+    serde_json::from_reader(BufReader::new(file)).map_err(|source| {
+        Error::Decode {
+            path: path.into(),
+            source,
+        }
+    })
 }
 
-/// Learn categories from a given directory. In the directory all the files
-/// should have a 'sample' extensions.
-pub fn learn_from_directory(path: &str) -> IoResult<Categories<String>> {
-    let files = get_files_from_directory(path)?;
+/// Trains one category per `*.sample` file in `path`, named after the file.
+///
+/// Sample contents are read lossily, so a stray non-UTF-8 byte costs one
+/// replacement character rather than the whole category.
+pub fn learn_from_directory(path: &str) -> Result<Categories<String>, Error> {
     let mut content = Categories::new();
 
-    for p in files {
+    for entry in get_files_from_directory(path)? {
+        let sample = entry?;
+
+        let name = sample
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| Error::UnnamedCategory(sample.clone()))?
+            .to_string();
+
         let mut buf: Vec<u8> = Vec::new();
+        File::open(&sample)
+            .map_err(Error::io(&sample))?
+            .read_to_end(&mut buf)
+            .map_err(Error::io(&sample))?;
 
-        let p = p.map_err(|_e| {
-            Error::new(ErrorKind::InvalidData, "failed reading glob path")
-        })?;
-
-        let _bytes = File::open(p.as_path())?.read_to_end(&mut buf)?;
-        if let Some(Some(name)) = p.as_path().file_stem().map(|n| n.to_str()) {
-            let str = String::from_utf8_lossy(&buf).to_string();
-            content.add_category(name.to_string(), &str);
-        }
+        content.add_category(name, &String::from_utf8_lossy(&buf));
     }
 
     Ok(content)
 }
 
-/// Returns all sample files in a given directory
-fn get_files_from_directory(path: &str) -> IoResult<Paths> {
-    glob(format!("{}/*.sample", path).as_str())
-        .map_err(|_p| Error::new(ErrorKind::InvalidData, "invalid data"))
+/// Lists the sample files in `path`.
+fn get_files_from_directory(path: &str) -> Result<Paths, Error> {
+    let pattern = format!("{path}/*.sample");
+
+    match glob(&pattern) {
+        Ok(paths) => Ok(paths),
+        Err(source) => Err(Error::Pattern { pattern, source }),
+    }
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn test_files_listing_in_path() {
-        let r: Vec<String> = get_files_from_directory(&"tests")
-            .expect("Some went wrong")
-            .map(|p| p.expect("read name"))
-            .map(|p| p.to_str().clone().expect("to string").to_string())
+        let mut found: Vec<PathBuf> = get_files_from_directory("tests")
+            .expect("tests is a valid glob pattern")
+            .map(|path| path.expect("read directory entry"))
             .collect();
 
-        assert_eq!(vec!["tests/english.sample", "tests/spanish.sample",], r);
+        found.sort();
+
+        assert_eq!(
+            vec![
+                ["tests", "english.sample"].iter().collect::<PathBuf>(),
+                ["tests", "spanish.sample"].iter().collect::<PathBuf>(),
+            ],
+            found
+        );
     }
 
     #[test]
     fn test_learn_from_directory() {
-        learn_from_directory("tests").expect("failed to read file");
+        let mut learned = learn_from_directory("tests")
+            .expect("train from tests")
+            .categories();
+
+        learned.sort();
+
+        assert_eq!(vec!["english", "spanish"], learned);
     }
 }
