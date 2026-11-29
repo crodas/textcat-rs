@@ -11,7 +11,7 @@ version = "0.4.0"
 authors = ["Cesar Rodas <cesar@rodasm.com.py>"]
 edition = "2024"
 rust-version = "1.86"
-exclude = ["tests/*", "benches/*"]
+exclude = ["tests/*", "benches/*", "docs/*.pdf"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

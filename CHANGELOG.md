@@ -20,7 +20,8 @@
 - `Categories::threshold`, `Default for Categories` and `Debug for Categories`.
 - `Ngrams::ngram`, which looks an n-gram up by value, as the counterpart to `position`. It existed but was private.
 - Tests for classification, persistence round-tripping and threshold handling, none of which had any, plus a golden snapshot of n-gram extraction and benchmarks under `benches/`.
-- A changelog, and a README whose examples are compiled as doctests.
+- `#![forbid(unsafe_code)]`, since nothing in here needs it.
+- A changelog, a README whose examples are compiled as doctests, and `docs/algorithm.md`, which puts the method and the constants that decide every outcome in one place, next to a copy of the paper it is checked against.
 
 ### Performance
 
@@ -41,6 +42,7 @@ Extraction is unchanged to the byte. A golden snapshot of both sample files guar
 - `set_threshold` returns `Result<(), InvalidThreshold>` instead of `Result<(), &str>`.
 - `get_categories` returns `Vec<(T, u64)>`. Its `Option` was `None` only when nothing had been trained, which was indistinguishable from the empty `Vec` an unmatched sample produced.
 - `Ngram::ngram` returns `&str` instead of `&String`.
+- `load` reads the model into memory and parses it from the slice rather than streaming it, which the parser can do without looking ahead one byte at a time. A file that is not UTF-8 is reported as `Error::Decode` rather than as `Error::Io`.
 - `Ngram` holds named fields instead of a tuple.
 - `thiserror` and `rustc-hash` are new dependencies, neither of which pulls in anything of its own. `rustc-hash` gives up collision resistance on the n-gram maps, where the keys are n-grams of the text being categorized rather than anything a caller chooses. The `glob` and `unicode-segmentation` floors moved to 0.3.4 and 1.13.
 - The sample files are no longer published to crates.io.

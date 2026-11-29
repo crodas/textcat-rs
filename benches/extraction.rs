@@ -8,9 +8,7 @@ use textcat::ngram::Ngrams;
 const SHORT: &str =
     "hi there, this is a test. Something else needs to be done.";
 
-/// A full document, which is the shape training extracts from. Kept here
-/// rather than read from `tests/` so the benchmark does not depend on files
-/// the package excludes.
+/// A full document, which is the shape training extracts from.
 const DOCUMENT: &str = include_str!("fixtures/english.sample");
 
 fn extraction(c: &mut Criterion) {

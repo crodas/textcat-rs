@@ -140,6 +140,12 @@ impl<'de> Deserialize<'de> for Ngram {
 }
 
 /// N-grams of one text, ranked most frequent first.
+///
+/// The rank lookup behind [`Ngrams::position`], [`Ngrams::ngram`] and
+/// [`Ngrams::distance`] is built on the first of those calls and then kept, so
+/// the first caller pays for the whole map even though all three take `&self`.
+/// That build is synchronized, which is what lets a trained profile sit in a
+/// `static` shared between threads.
 #[derive(Debug, Clone)]
 pub struct Ngrams {
     ngrams: Vec<Ngram>,
@@ -322,7 +328,7 @@ impl Ngrams {
     /// the same profile loaded from a file, and a profile trained on a longer
     /// sample is not penalized for having a longer tail.
     ///
-    /// [^1]: Cavnar and Trenkle, 1994.
+    /// [^1]: Cavnar and Trenkle, [N-Gram-Based Text Categorization](https://www.let.rug.nl/vannoord/TextCat/textcat.pdf), 1994.
     pub fn distance(&self, another: &Ngrams) -> u64 {
         let ranking = another.index();
 
